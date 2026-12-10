@@ -2,7 +2,7 @@
 
 Todo lo de PS5SX3 en este fork: el workflow [`ps5sx3.yml`](../workflows/ps5sx3.yml) usa esta carpeta.
 
-Cada 6 horas un workflow mira si el desarrollador de PS5SX3 publicó una versión nueva. Si la hay:
+Una vez al día un workflow mira si el desarrollador de PS5SX3 publicó una versión nueva. Si la hay:
 
 1. baja el zip oficial y comprueba su tamaño y SHA-256;
 2. aplica al `eboot.bin` el fix del público de The Bigs 2 (RPCS3 #17741) con `autopatch.py`;
