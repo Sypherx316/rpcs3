@@ -1,17 +1,16 @@
 /* PS5SX3 update fetcher: runs in place of PS5SX3-Installer.elf.
  *
  * PS5SX3 starts "PS5SX3-Installer.elf" from its folder to install a new build. This program takes that
- * place and does one extra thing first: the build this repository publishes is encrypted, so it
- * downloads it, checks it with the key kept on the console, decrypts it and leaves the plain zip where
- * the real installer looks for a finished download. Then it starts the real installer
+ * place and does one extra thing first: it downloads the build this repository publishes (the official
+ * PS5SX3 zip with the The Bigs 2 fix applied), checks its size and SHA-256 against latest.json, and leaves
+ * the zip where the real installer looks for a finished download. Then it starts the real installer
  * (PS5SX3-Installer-stock.elf) exactly the way PS5SX3 would have. The real installer finds the zip,
  * sees that its SHA-256 is the one latest.json gives, and installs it with its usual backup.
  *
  * Nothing in PS5SX3's folder is written by this program. If anything here fails, the real installer is
  * still started; it then cannot find the zip, says so, and changes nothing.
  *
- * Package: "TB2PS5" 01 00 | 16-byte counter | AES-256-CTR(zip) | HMAC-SHA256 of everything before it.
- * Key: /data/rpcs3/tb2-update.key, 128 hex characters (AES key, then HMAC key).
+ * The zip is public and not encrypted: no key is needed on the console.
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -30,7 +29,6 @@
 
 #include <curl/curl.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
 
 #define BLOCK_SIZE 0x238
 #define BLOCK_URL 0x38
@@ -40,7 +38,6 @@
 #define WORK_DIR "/data/PS5SX3-Installer"
 #define DOWNLOAD_DIR WORK_DIR "/download"
 #define LOG_FILE WORK_DIR "/tb2-fetch.log"
-#define KEY_FILE "/data/rpcs3/tb2-update.key"
 #define MOUNT_LINK "/user/app/PPSA99303/mount.lnk"
 #define DEFAULT_TITLE_DIR "/data/homebrew/PPSA99303"
 #define STOCK_NAME "PS5SX3-Installer-stock.elf"
@@ -120,16 +117,6 @@ static int read_file(const char *path, unsigned char **out, size_t *size, size_t
   buf[n] = 0;
   *out = buf;
   *size = (size_t)n;
-  return 0;
-}
-
-static int hex_to_bytes(const char *hex, unsigned char *out, size_t count) {
-  for (size_t i = 0; i < count; i++) {
-    unsigned v;
-    if (sscanf(hex + i * 2, "%2x", &v) != 1)
-      return -1;
-    out[i] = (unsigned char)v;
-  }
   return 0;
 }
 
@@ -338,14 +325,15 @@ static long http_once(const char *url, struct sink *sink, int verify, int own_dn
 }
 
 /* GET url into the sink, following redirects (GitHub sends Release downloads to another host).
- * Certificates are checked first; if that check itself fails the request is repeated without it: what is
- * installed is still safe, because the package carries an HMAC made with the console's own key. */
+ * The certificates are always checked: the package is not encrypted or signed, so the TLS connection is what
+ * protects latest.json (and with it the SHA-256 of the zip). If the check fails, nothing is downloaded. */
 static int http_get(const char *first_url, struct sink *sink) {
   char url[2048], next[2048];
   snprintf(url, sizeof url, "%s", first_url);
   for (int hop = 0; hop < 8; hop++) {
     long status = -1;
-    int verify = 1, own_dns = 0;
+    const int verify = 1;
+    int own_dns = 0;
     for (int attempt = 0; attempt < 4; attempt++) {
       if (sink->file) {
         rewind(sink->file);
@@ -360,10 +348,6 @@ static int http_get(const char *first_url, struct sink *sink) {
         break;
       if (code == CURLE_COULDNT_RESOLVE_HOST && !own_dns)
         own_dns = 1;
-      else if ((code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE ||
-                code == CURLE_SSL_CERTPROBLEM || code == CURLE_SSL_CONNECT_ERROR) &&
-               verify)
-        verify = 0;
       else
         return -1;
     }
@@ -406,92 +390,6 @@ static int sha256_file(const char *path, char hex[65], long long *size) {
   return 0;
 }
 
-/* Checks the package's HMAC, then decrypts it into 'out_path'. Returns 0 and the zip's SHA-256. */
-static int open_package(const char *pkg_path, const char *out_path, const unsigned char *aes_key,
-                        const unsigned char *mac_key, char zip_sha[65], long long *zip_size) {
-  static unsigned char buf[1 << 16], plain[(1 << 16) + 32];
-  struct stat st;
-  if (stat(pkg_path, &st) != 0 || st.st_size < 8 + 16 + 32) {
-    logf_("the package is too small");
-    return -1;
-  }
-  long long body = st.st_size - 32;
-  FILE *in = fopen(pkg_path, "rb");
-  if (!in)
-    return -1;
-
-  /* 1: the HMAC over everything before it */
-  HMAC_CTX *mac = HMAC_CTX_new();
-  HMAC_Init_ex(mac, mac_key, 32, EVP_sha256(), NULL);
-  long long left = body;
-  while (left > 0) {
-    size_t want = left > (long long)sizeof buf ? sizeof buf : (size_t)left;
-    if (fread(buf, 1, want, in) != want) {
-      HMAC_CTX_free(mac);
-      fclose(in);
-      return -1;
-    }
-    HMAC_Update(mac, buf, want);
-    left -= (long long)want;
-  }
-  unsigned char tag[32], expected[32];
-  unsigned len = 0;
-  HMAC_Final(mac, expected, &len);
-  HMAC_CTX_free(mac);
-  if (fread(tag, 1, 32, in) != 32 || CRYPTO_memcmp(tag, expected, 32) != 0) {
-    logf_("the package's signature is wrong: damaged download, or made with another key");
-    fclose(in);
-    return -1;
-  }
-
-  /* 2: decrypt */
-  unsigned char head[24];
-  rewind(in);
-  if (fread(head, 1, 24, in) != 24 || memcmp(head, "TB2PS5\x01\x00", 8) != 0) {
-    logf_("the package has an unknown header");
-    fclose(in);
-    return -1;
-  }
-  FILE *out = fopen(out_path, "wb");
-  if (!out) {
-    logf_("can't create %s: %s", out_path, strerror(errno));
-    fclose(in);
-    return -1;
-  }
-  EVP_CIPHER_CTX *aes = EVP_CIPHER_CTX_new();
-  EVP_MD_CTX *sha = EVP_MD_CTX_new();
-  EVP_DecryptInit_ex(aes, EVP_aes_256_ctr(), NULL, aes_key, head + 8);
-  EVP_DigestInit_ex(sha, EVP_sha256(), NULL);
-  int ok = 1, produced = 0;
-  left = body - 24;
-  *zip_size = 0;
-  while (ok && left > 0) {
-    size_t want = left > (long long)sizeof buf ? sizeof buf : (size_t)left;
-    if (fread(buf, 1, want, in) != want || !EVP_DecryptUpdate(aes, plain, &produced, buf, (int)want) ||
-        fwrite(plain, 1, (size_t)produced, out) != (size_t)produced)
-      ok = 0;
-    EVP_DigestUpdate(sha, plain, (size_t)produced);
-    *zip_size += produced;
-    left -= (long long)want;
-  }
-  if (ok && EVP_DecryptFinal_ex(aes, plain, &produced) && produced > 0) {
-    ok = fwrite(plain, 1, (size_t)produced, out) == (size_t)produced;
-    EVP_DigestUpdate(sha, plain, (size_t)produced);
-    *zip_size += produced;
-  }
-  unsigned char md[32];
-  EVP_DigestFinal_ex(sha, md, &len);
-  bytes_to_hex(md, 32, zip_sha);
-  EVP_CIPHER_CTX_free(aes);
-  EVP_MD_CTX_free(sha);
-  fclose(in);
-  if (fclose(out) != 0)
-    ok = 0;
-  if (!ok)
-    logf_("the package could not be decrypted to %s: %s", out_path, strerror(errno));
-  return ok ? 0 : -1;
-}
-
 /* Brings the build latest.json describes to DOWNLOAD_DIR/PS5SX3-<build>.zip. 0 when it is there. */
 static int stage_update(const char *feed_url) {
   struct sink feed = {.limit = 65536};
@@ -516,52 +414,39 @@ static int stage_update(const char *feed_url) {
   }
   logf_("latest build: %s, %lld bytes, sha256 %s", build, size, sha);
 
-  char zip_path[256], part_path[256], pkg_path[256], pkg_url[1100], have[65];
+  char zip_path[256], part_path[256], have[65];
   snprintf(zip_path, sizeof zip_path, DOWNLOAD_DIR "/PS5SX3-%s.zip", build);
-  snprintf(part_path, sizeof part_path, "%s.tb2-part", zip_path);
-  snprintf(pkg_path, sizeof pkg_path, "%s.tb2", zip_path);
-  snprintf(pkg_url, sizeof pkg_url, "%s.tb2", zip_url);
+  snprintf(part_path, sizeof part_path, "%s.part", zip_path);
   long long have_size = 0;
   if (sha256_file(zip_path, have, &have_size) == 0 && strcmp(have, sha) == 0) {
     logf_("%s is already there and matches", zip_path);
     return 0;
   }
 
-  unsigned char *key_text = NULL, aes_key[32], mac_key[32];
-  size_t key_len = 0;
-  if (read_file(KEY_FILE, &key_text, &key_len, 4096) != 0 || key_len < 128 ||
-      hex_to_bytes((char *)key_text, aes_key, 32) || hex_to_bytes((char *)key_text + 64, mac_key, 32)) {
-    notify("PS5SX3 (fix The Bigs 2): falta la clave %s", KEY_FILE);
-    free(key_text);
-    return -1;
-  }
-  free(key_text);
-
   mkdir(WORK_DIR, 0777);
   mkdir(DOWNLOAD_DIR, 0777);
   notify("PS5SX3 %s con el fix de The Bigs 2: descargando (%lld MB)...", build, size / (1024 * 1024));
   struct sink pkg = {.limit = (size_t)size + 4096};
-  pkg.file = fopen(pkg_path, "wb+");
+  pkg.file = fopen(part_path, "wb+");
   if (!pkg.file) {
-    logf_("can't create %s: %s", pkg_path, strerror(errno));
+    logf_("can't create %s: %s", part_path, strerror(errno));
     return -1;
   }
-  int got = http_get(pkg_url, &pkg);
+  int got = http_get(zip_url, &pkg);
   if (fclose(pkg.file) != 0)
     got = -1;
   if (got != 0) {
     notify("PS5SX3 (fix The Bigs 2): no se pudo descargar la version %s", build);
-    unlink(pkg_path);
+    unlink(part_path);
     return -1;
   }
-  logf_("downloaded %zu bytes from %s", pkg.size, pkg_url);
+  logf_("downloaded %zu bytes from %s", pkg.size, zip_url);
 
   char zip_sha[65];
   long long zip_size = 0;
-  int result = open_package(pkg_path, part_path, aes_key, mac_key, zip_sha, &zip_size);
-  unlink(pkg_path);
+  int result = sha256_file(part_path, zip_sha, &zip_size);
   if (result == 0 && (strcmp(zip_sha, sha) != 0 || zip_size != size)) {
-    logf_("the decrypted zip is %lld bytes, sha256 %s: not what latest.json gives", zip_size, zip_sha);
+    logf_("the download is %lld bytes, sha256 %s: not what latest.json gives", zip_size, zip_sha);
     result = -1;
   }
   if (result == 0 && rename(part_path, zip_path) != 0) {
@@ -573,7 +458,7 @@ static int stage_update(const char *feed_url) {
     notify("PS5SX3 (fix The Bigs 2): la descarga de %s no paso la comprobacion. No se cambio nada.", build);
     return -1;
   }
-  logf_("%s is ready (signature and SHA-256 checked)", zip_path);
+  logf_("%s is ready (size and SHA-256 checked)", zip_path);
   return 0;
 }
 

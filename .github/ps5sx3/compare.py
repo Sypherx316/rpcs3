@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
-"""Compares two PS5SX3 packages (.tb2) entry by entry, to check a rebuild against what is published.
+"""Compares two PS5SX3 zips entry by entry, to check a rebuild against what is published.
 
-    PS5_KEY=... python compare.py published.tb2 rebuilt.tb2
+    python compare.py published.zip rebuilt.zip
 
-Both are decrypted in memory (nothing is written in the clear). Exit code 0 when the eboot.bin and every
-other entry match; the console-side fetcher may differ (it is rebuilt with the runner's current CA
+Exit code 0 when the eboot.bin and every other entry match; the console-side fetcher may differ (it is rebuilt with the runner's current CA
 certificates), so a difference there is reported but not counted.
 """
 import hashlib
 import io
-import os
 import sys
 import zipfile
 
-from build_update import EBOOT, INSTALLER, decrypt
+from build_update import EBOOT, INSTALLER
 
 
-def entries(path, key):
-    plain = decrypt(open(path, "rb").read(), key)
+def entries(path):
+    plain = open(path, "rb").read()
     with zipfile.ZipFile(io.BytesIO(plain)) as z:
         listed = [(i.filename, i.CRC, i.file_size) for i in z.infolist()]
         eboot = hashlib.sha256(z.read(EBOOT)).hexdigest()
@@ -27,9 +25,8 @@ def entries(path, key):
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
-    key = os.environ["PS5_KEY"]
-    a_sha, a, a_eboot = entries(sys.argv[1], key)
-    b_sha, b, b_eboot = entries(sys.argv[2], key)
+    a_sha, a, a_eboot = entries(sys.argv[1])
+    b_sha, b, b_eboot = entries(sys.argv[2])
     print(f"zip sha256: published {a_sha}")
     print(f"            rebuilt   {b_sha}")
     print(f"eboot.bin:  published {a_eboot}")

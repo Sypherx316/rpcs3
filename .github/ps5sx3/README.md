@@ -9,7 +9,7 @@ Una vez al día un workflow mira si el desarrollador de PS5SX3 publicó una vers
 3. vuelve a armar el zip sin tocar ningún otro archivo;
 4. pone en el zip el instalador propio (`installer/`, se compila en el mismo workflow) como
    `PS5SX3-Installer.elf` y deja el original al lado como `PS5SX3-Installer-stock.elf`;
-5. lo sube **cifrado** (`PS5SX3-<versión>-thebigs2-fix.zip.tb2`) al Release más nuevo de este fork, donde están
+5. lo sube, **público y sin cifrar** (`PS5SX3-<versión>-thebigs2-fix.zip`), al Release más nuevo de este fork, donde están
    también RPCS3 para Windows, Linux y PS5, y actualiza `ps5sx3/latest.json`.
 
 Cuando sale un Release nuevo de RPCS3, el mismo workflow vuelve a poner ahí el paquete de PS5SX3. En cada Release
@@ -31,9 +31,9 @@ PS5SX3 lee `rpcs3/config/update-url.txt` (dentro de su carpeta) y, si tiene una 
 ahí las actualizaciones. Con la dirección de `ps5sx3/latest.json` de `rpcs3` avisa de cada versión nueva igual que siempre.
 Al aceptar, lanza `PS5SX3-Installer.elf`, que aquí es `installer/main.c`:
 
-1. baja `latest.json` y el paquete `.tb2`;
-2. comprueba la firma HMAC con `/data/rpcs3/tb2-update.key` y lo descifra;
-3. deja el zip en `/data/PS5SX3-Installer/download/` y comprueba su SHA-256;
+1. baja `latest.json` y el zip (siempre comprobando los certificados HTTPS; no hace falta ninguna clave);
+2. comprueba el tamaño y el SHA-256 del zip contra `latest.json`;
+3. deja el zip en `/data/PS5SX3-Installer/download/`;
 4. lanza el instalador original, que reutiliza ese zip, instala con sus respaldos y vuelve a abrir PS5SX3.
 
 Si algo falla, no se toca nada de PS5SX3. Registro: `/data/PS5SX3-Installer/tb2-fetch.log`.
@@ -55,14 +55,13 @@ avisa por correo) y la consola se queda en la versión anterior.
 | `reference_tb20.json` | La función tal como está en la TB20, para reconocer las versiones con *frame pointer* |
 | `reference_tb24.json` | La función tal como está en la TB24.1, para reconocer las versiones sin *frame pointer* |
 | `make_reference.py` | Regenera una referencia desde el `eboot.bin` original de la TB20 o de la TB24.1 |
-| `build_update.py` | Baja la versión del desarrollador, la arregla, la cifra y escribe `latest.json` |
+| `build_update.py` | Baja la versión del desarrollador, la arregla y escribe `latest.json` |
 | `compare.py` | Compara un paquete recompilado con el publicado (lo usa el modo `dry_run`) |
 | `setup_ps5.ps1` | Prepara la consola una sola vez: instalador propio y dirección del aviso |
 | `../../ps5sx3/latest.json` | Lo que lee la consola: versión, tamaño y SHA-256 del zip arreglado |
 | `installer/` | El instalador propio para la consola (C, ps5-payload-sdk) |
 
-Secreto necesario: `PS5_KEY` (128 caracteres hex: clave AES-256 + clave HMAC), la misma que tiene la consola y la
-misma que cifra RPCS3 para PS5.
+No hace falta ningún secreto: el zip es público y cualquiera puede usar este instalador.
 
 Para probar un cambio sin publicar nada: **Run workflow** con `dry_run`, o cualquier push que cambie esta carpeta.
 Compila la versión actual del desarrollador y la compara con el paquete que tiene la consola.

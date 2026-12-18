@@ -8,17 +8,13 @@
 4. Writes, into --out:
      latest.json             what PS5SX3 and its installer read: the size and SHA-256 are those of the
                              fixed zip, so the installer accepts it once it is on the console
-     PS5SX3-<build>.zip.tb2  the fixed zip, encrypted and signed with PS5_KEY
+     PS5SX3-<build>.zip      the fixed zip, public and not encrypted
      build-info.json         what was done, for the release notes
-
-The zip is never published in the clear. File format of .tb2, the same as the RPCS3 PS5 package:
-"TB2PS5" 01 00 | 16-byte counter | AES-256-CTR(zip) | HMAC-SHA256 of everything before it.
 
 Exit codes: 0 built, 10 nothing new (--have is the developer's current build), 2 refused / failed.
 """
 import argparse
 import hashlib
-import hmac
 import io
 import json
 import os
@@ -26,8 +22,6 @@ import re
 import sys
 import urllib.request
 import zipfile
-
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from autopatch import AlreadyFixed, Refused, autopatch
 
@@ -81,25 +75,6 @@ def rebuild_zip(original, replacements, additions):
                 if after == item.filename:
                     put(name, extra, item)
     return out.getvalue()
-
-
-def encrypt(plain, key_hex):
-    if not re.fullmatch(r"[0-9a-fA-F]{128}", key_hex):
-        raise SystemExit("PS5_KEY must be 128 hex characters (AES-256 key, then HMAC key)")
-    aes_key, mac_key = bytes.fromhex(key_hex[:64]), bytes.fromhex(key_hex[64:])
-    iv = os.urandom(16)
-    enc = Cipher(algorithms.AES(aes_key), modes.CTR(iv)).encryptor()
-    body = b"TB2PS5\x01\x00" + iv + enc.update(plain) + enc.finalize()
-    return body + hmac.new(mac_key, body, hashlib.sha256).digest()
-
-
-def decrypt(package, key_hex):
-    """The console's side, to check each package before it is published."""
-    body, tag = package[:-32], package[-32:]
-    if not hmac.compare_digest(hmac.new(bytes.fromhex(key_hex[64:]), body, hashlib.sha256).digest(), tag):
-        raise SystemExit("the package's HMAC does not verify")
-    dec = Cipher(algorithms.AES(bytes.fromhex(key_hex[:64])), modes.CTR(body[8:24])).decryptor()
-    return dec.update(body[24:]) + dec.finalize()
 
 
 def main():
@@ -168,11 +143,8 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     zip_name = f"PS5SX3-{build}.zip"
-    package = encrypt(final, os.environ.get("PS5_KEY", ""))
-    if decrypt(package, os.environ["PS5_KEY"]) != final:
-        raise SystemExit("the package does not decrypt back to the zip")
-    with open(os.path.join(args.out, zip_name + ".tb2"), "wb") as f:
-        f.write(package)
+    with open(os.path.join(args.out, zip_name), "wb") as f:
+        f.write(final)
     notes = (up.get("notes") or "").strip()
     latest = {
         "build": build, "number": up["number"], "hotfix": up.get("hotfix", 0),
@@ -184,10 +156,10 @@ def main():
         json.dump(latest, f, indent=1)
         f.write("\n")
     info = {"build": build, "developer_zip_sha256": up["sha256"], "published_zip_sha256": latest["sha256"],
-            "package": zip_name + ".tb2", "patch": report}
+            "package": zip_name, "patch": report}
     with open(os.path.join(args.out, "build-info.json"), "w", newline="\n") as f:
         json.dump(info, f, indent=1)
-    print(f"built {zip_name}.tb2 ({note}); zip sha256 {latest['sha256']}")
+    print(f"built {zip_name} ({note}); zip sha256 {latest['sha256']}")
     return 0
 
 

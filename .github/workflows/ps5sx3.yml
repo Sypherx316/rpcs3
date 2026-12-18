@@ -4,10 +4,11 @@ name: PS5SX3 + The Bigs 2 fix
 # The tools are in .github/ps5sx3 (see its README.md). Once a day, and after each run of the RPCS3 workflow:
 #  1. asks the PS5SX3 developer's update server for the newest build;
 #  2. if the newest Release does not have it yet (a new PS5SX3 build, or a new Release of RPCS3), downloads it,
-#     applies the fix to its eboot.bin, puts the console-side fetcher in the zip, encrypts it with PS5_KEY and
-#     attaches it as PS5SX3-<build>-thebigs2-fix.zip.tb2 (only the newest PS5SX3 package stays in that Release);
+#     applies the fix to its eboot.bin, puts the console-side fetcher in the zip and
+#     attaches it, public and not encrypted, as PS5SX3-<build>-thebigs2-fix.zip (only the newest PS5SX3 package
+#     stays in that Release);
 #  3. writes ps5sx3/latest.json, the notice PS5SX3 reads on the console (rpcs3/config/update-url.txt points to its
-#     raw address, served without redirects); its "zip" is that package without ".tb2", which the fetcher adds.
+#     raw address, served without redirects); its "zip" is that package.
 # A build the fix does not recognise is never published: the run fails (GitHub sends an e-mail) and the console stays
 # on the build it has. If a new Release of RPCS3 comes out meanwhile, the package the console has is copied into it.
 # "dry_run", and every push that changes .github/ps5sx3, builds the developer's current build without publishing
@@ -78,7 +79,7 @@ jobs:
             go=true
           elif [ "$theirs" != "$have" ]; then
             go=true
-          elif ! grep -qxF "PS5SX3-$have-thebigs2-fix.zip.tb2" <<< "$names"; then
+          elif ! grep -qxF "PS5SX3-$have-thebigs2-fix.zip" <<< "$names"; then
             echo "$tag does not have PS5SX3 $have yet"
             go=true
           else
@@ -90,7 +91,7 @@ jobs:
       - name: Tools
         if: steps.check.outputs.go == 'true'
         run: |
-          pip install --quiet capstone==5.0.6 keystone-engine==0.9.2 cryptography
+          pip install --quiet capstone==5.0.6 keystone-engine==0.9.2
           wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
           sudo tar xf ps5-payload-dev.tar.gz -C /
           rm ps5-payload-dev.tar.gz
@@ -109,13 +110,8 @@ jobs:
         if: steps.check.outputs.go == 'true'
         working-directory: .github/ps5sx3
         env:
-          PS5_KEY: ${{ secrets.PS5_KEY }}
           TAG: ${{ steps.check.outputs.tag }}
         run: |
-          if [ ${#PS5_KEY} -ne 128 ]; then
-            echo "::error::The PS5_KEY secret is missing. Run: gh secret set PS5_KEY -R $REPO < your-key-file"
-            exit 1
-          fi
           set +e
           python build_update.py --out out --installer installer/PS5SX3-Installer.elf \
             --zip-base "https://github.com/$REPO/releases/download/$TAG"
@@ -123,7 +119,7 @@ jobs:
           set -e
           if [ "$code" = 0 ]; then
             build=$(jq -r .build out/latest.json)
-            mv "out/PS5SX3-$build.zip.tb2" "out/PS5SX3-$build-thebigs2-fix.zip.tb2"
+            mv "out/PS5SX3-$build.zip" "out/PS5SX3-$build-thebigs2-fix.zip"
             jq --arg zip "https://github.com/$REPO/releases/download/$TAG/PS5SX3-$build-thebigs2-fix.zip" \
               '.zip = $zip' out/latest.json > out/notice.json
             cat out/build-info.json
@@ -136,7 +132,6 @@ jobs:
         if: steps.build.outputs.built == 'true' && env.DRY_RUN == 'true'
         working-directory: .github/ps5sx3
         env:
-          PS5_KEY: ${{ secrets.PS5_KEY }}
           BUILD: ${{ steps.build.outputs.build }}
           HAVE: ${{ steps.check.outputs.have }}
         run: |
@@ -145,8 +140,11 @@ jobs:
             echo "The developer's $BUILD is not published yet (the console has ${HAVE:-nothing}): nothing to compare."
             exit 0
           fi
-          curl -fsSL --retry 3 "$(jq -r .zip ../../ps5sx3/latest.json).tb2" -o published.tb2
-          python compare.py published.tb2 "out/PS5SX3-$BUILD-thebigs2-fix.zip.tb2"
+          curl -fsSL --retry 3 "$(jq -r .zip ../../ps5sx3/latest.json)" -o published.zip || {
+            echo "The published package is not there as a public zip yet: nothing to compare."
+            exit 0
+          }
+          python compare.py published.zip "out/PS5SX3-$BUILD-thebigs2-fix.zip"
 
       - name: Publish in the newest Release
         id: publish
@@ -156,11 +154,11 @@ jobs:
           BUILD: ${{ steps.build.outputs.build }}
         run: |
           set -euo pipefail
-          asset="PS5SX3-$BUILD-thebigs2-fix.zip.tb2"
+          asset="PS5SX3-$BUILD-thebigs2-fix.zip"
           gh release upload "$TAG" -R "$REPO" ".github/ps5sx3/out/$asset" --clobber
           # Only the newest PS5SX3 package stays in the Release
           gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' |
-            grep -E '^PS5SX3-.*-thebigs2-fix\.zip\.tb2$' | grep -vxF "$asset" |
+            grep -E '^PS5SX3-.*-thebigs2-fix\.zip(\.tb2)?$' | grep -vxF "$asset" |
             while read -r old; do gh release delete-asset "$TAG" "$old" -R "$REPO" --yes; done || true
           cp .github/ps5sx3/out/notice.json ps5sx3/latest.json
           echo "done=true" >> "$GITHUB_OUTPUT"
@@ -176,21 +174,20 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$HAVE" ] || exit 0
-          asset="PS5SX3-$HAVE-thebigs2-fix.zip.tb2"
+          asset="PS5SX3-$HAVE-thebigs2-fix.zip"
           if gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' | grep -qxF "$asset"; then
             echo "$TAG already has $asset"
             exit 0
           fi
-          src="$(jq -r .zip ps5sx3/latest.json).tb2"
+          src="$(jq -r .zip ps5sx3/latest.json)"
           size=$(jq -r .size ps5sx3/latest.json)
           if ! curl -fsSL --retry 3 "$src" -o "$RUNNER_TEMP/$asset"; then
             echo "::error::$src is not there any more: $TAG has no PS5SX3 until the next build is published"
             exit 0
           fi
-          # The package is the zip plus 56 bytes (header 8, counter 16, HMAC 32)
-          [ "$(stat -c %s "$RUNNER_TEMP/$asset")" -eq $((size + 56)) ] || { echo "::error::the package has the wrong size"; exit 1; }
+          [ "$(stat -c %s "$RUNNER_TEMP/$asset")" -eq "$size" ] || { echo "::error::the package has the wrong size"; exit 1; }
           gh release upload "$TAG" -R "$REPO" "$RUNNER_TEMP/$asset"
-          jq --arg zip "https://github.com/$REPO/releases/download/$TAG/${asset%.tb2}" '.zip = $zip' ps5sx3/latest.json > "$RUNNER_TEMP/notice.json"
+          jq --arg zip "https://github.com/$REPO/releases/download/$TAG/$asset" '.zip = $zip' ps5sx3/latest.json > "$RUNNER_TEMP/notice.json"
           cp "$RUNNER_TEMP/notice.json" ps5sx3/latest.json
           echo "done=true" >> "$GITHUB_OUTPUT"
 
@@ -204,7 +201,7 @@ jobs:
           cp ps5sx3/latest.json "$RUNNER_TEMP/ps5sx3-latest.json"
           gh release upload "$TAG" -R "$REPO" "$RUNNER_TEMP/ps5sx3-latest.json" --clobber
           gh release view "$TAG" -R "$REPO" --json body --jq .body > "$RUNNER_TEMP/body.md"
-          line="- PS5SX3 $build (PPSA99303) with the The Bigs 2 fix: encrypted, personal use only. On the console it updates itself from this page (ps5sx3/latest.json); made in this fork ([.github/ps5sx3](https://github.com/$REPO/tree/master/.github/ps5sx3)) from the official PS5SX3 builds by Sword."
+          line="- PS5SX3 $build (PPSA99303) with the The Bigs 2 fix (public, not encrypted). On the console it updates itself from this page (ps5sx3/latest.json); made in this fork ([.github/ps5sx3](https://github.com/$REPO/tree/master/.github/ps5sx3)) from the official PS5SX3 builds by Sword."
           python3 - "$line" "$RUNNER_TEMP/body.md" <<'EOF'
           import sys
           line, path = sys.argv[1], sys.argv[2]
